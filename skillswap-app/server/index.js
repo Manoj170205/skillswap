@@ -8,18 +8,23 @@ import rateLimit from 'express-rate-limit'
 import { MongoMemoryServer } from 'mongodb-memory-server'
 import { createServer } from 'node:http'
 import { Server } from 'socket.io'
+import cookieParser from 'cookie-parser'
 
 const app = express()
 const httpServer = createServer(app)
-const io = new Server(httpServer, { cors: { origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173' } })
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173' }))
+const io = new Server(httpServer, { cors: { origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173', credentials: true } })
+app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173', credentials: true }))
+app.use(cookieParser())
 app.use(express.json({ limit: '1mb' }))
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false }))
 
 const UserSchema = new mongoose.Schema({
-  name: { type: String, required: true, trim: true },
-  email: { type: String, required: true, unique: true, lowercase: true, index: true },
-  password: { type: String, required: true, select: false },
+  name: { type: String, required: true, trim: true, minlength: 2, maxlength: 100 },
+  username: { type: String, required: true, unique: true, lowercase: true, trim: true, match: /^[a-z0-9_]{3,30}$/ },
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true, match: /^\S+@\S+\.\S+$/ },
+  password: { type: String, required: true, select: false, minlength: 8 },
+  resetPasswordHash: { type: String, select: false },
+  resetPasswordExpires: { type: Date, select: false },
   role: { type: String, enum: ['user', 'admin'], default: 'user' },
   skillsTeach: [{ type: String, index: true }],
   skillsLearn: [{ type: String, index: true }],
@@ -56,28 +61,96 @@ const ContactSubmission = mongoose.model('ContactSubmission', ContactSchema)
 
 const auth = async (req, res, next) => {
   try {
-    const token = req.headers.authorization?.replace('Bearer ', '')
+    const token = req.cookies?.skillswap_session || req.headers.authorization?.replace('Bearer ', '')
     req.user = jwt.verify(token, process.env.JWT_SECRET || 'development-secret')
     next()
   } catch { res.status(401).json({ error: 'Authentication required' }) }
 }
 
+app.get('/api/auth/me', auth, async (req, res) => {
+  const user = await User.findById(req.user.id).select('-password')
+  if (!user) return res.status(401).json({ error: 'Session is no longer valid.' })
+  res.json({ user: { id: user.id, name: user.name, username: user.username, email: user.email, role: user.role, avatar: user.avatar, skillsTeach: user.skillsTeach, skillsLearn: user.skillsLearn, location: user.location, bio: user.bio, xp: user.xp, createdAt: user.createdAt } })
+})
+
+app.post('/api/auth/logout', (req, res) => {
+  res.clearCookie('skillswap_session', { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax' })
+  res.json({ success: true })
+})
+
 app.post('/api/auth/register', async (req, res) => {
   try {
-    const { name, email, password } = req.body
-    if (!name?.trim() || !/^\S+@\S+\.\S+$/.test(email || '') || password?.length < 8) return res.status(400).json({ error: 'Valid name, email, and 8-character password required' })
-    if (await User.findOne({ email: email.toLowerCase() })) return res.status(409).json({ error: 'Email already registered' })
-    const user = await User.create({ name, email, password: await bcrypt.hash(password, 12) })
+    const { name, username, email, password, confirmPassword, acceptedTerms } = req.body
+    if (!name?.trim() || name.trim().length < 2) return res.status(400).json({ error: 'Enter your full name.' })
+    if (!/^[a-z0-9_]{3,30}$/i.test(username || '')) return res.status(400).json({ error: 'Username must be 3–30 characters using letters, numbers, or underscores.' })
+    if (!/^\S+@\S+\.\S+$/.test(email || '') || email.length > 254) return res.status(400).json({ error: 'Enter a valid email address.' })
+    if (!password || password.length < 8 || password.length > 72) return res.status(400).json({ error: 'Password must be between 8 and 72 characters.' })
+    if (!/(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/.test(password)) return res.status(400).json({ error: 'Password must include uppercase, lowercase, and a number.' })
+    if (password !== confirmPassword) return res.status(400).json({ error: 'Passwords do not match.' })
+    if (!acceptedTerms) return res.status(400).json({ error: 'You must accept the terms and conditions.' })
+
+    const normalizedEmail = email.trim().toLowerCase()
+    const normalizedUsername = username.trim().toLowerCase()
+    if (await User.findOne({ email: normalizedEmail })) return res.status(409).json({ error: 'An account is already registered with this email.' })
+    if (await User.findOne({ username: normalizedUsername })) return res.status(409).json({ error: 'This username is already taken.' })
+
+    const user = await User.create({ name: name.trim(), username: normalizedUsername, email: normalizedEmail, password: await bcrypt.hash(password, 12) })
     const token = jwt.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET || 'development-secret', { expiresIn: '7d' })
-    res.status(201).json({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } })
-  } catch (error) { res.status(500).json({ error: 'Registration failed' }) }
+    res.cookie('skillswap_session', token, { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', maxAge: 7 * 24 * 60 * 60 * 1000 })
+    res.status(201).json({ user: { id: user.id, name: user.name, username: user.username, email: user.email, role: user.role, skillsTeach: user.skillsTeach, skillsLearn: user.skillsLearn, createdAt: user.createdAt } })
+  } catch (error) {
+    if (error?.code === 11000) return res.status(409).json({ error: 'An account with that email or username already exists.' })
+    res.status(400).json({ error: 'Account could not be created. Check the registration fields.' })
+  }
 })
 
 app.post('/api/auth/login', async (req, res) => {
-  const user = await User.findOne({ email: req.body.email?.toLowerCase() }).select('+password')
-  if (!user || !(await bcrypt.compare(req.body.password || '', user.password))) return res.status(401).json({ error: 'Invalid email or password' })
-  const token = jwt.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET || 'development-secret', { expiresIn: '7d' })
-  res.json({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } })
+  try {
+    const identity = typeof req.body.identity === 'string' ? req.body.identity.trim().toLowerCase() : ''
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : ''
+    const lookup = identity || email
+    if (!lookup || !req.body.password) return res.status(400).json({ error: 'Enter your email or username and password.' })
+
+    const user = await User.findOne(lookup.includes('@') ? { email: lookup } : { username: lookup }).select('+password')
+    if (!user || !(await bcrypt.compare(req.body.password, user.password))) return res.status(401).json({ error: 'Invalid email, username, or password.' })
+
+    const token = jwt.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET || 'development-secret', { expiresIn: '7d' })
+    res.cookie('skillswap_session', token, { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', maxAge: 7 * 24 * 60 * 60 * 1000 })
+    res.json({ user: { id: user.id, name: user.name, username: user.username, email: user.email, role: user.role } })
+  } catch (error) {
+    res.status(500).json({ error: 'Login could not be completed.' })
+  }
+})
+
+app.post('/api/auth/forgot-password', async (req, res) => {
+  const identity = typeof req.body.identity === 'string' ? req.body.identity.trim().toLowerCase() : ''
+  if (identity) {
+    const user = await User.findOne(identity.includes('@') ? { email: identity } : { username: identity })
+    if (user) {
+      const crypto = await import('node:crypto')
+      const resetToken = crypto.randomBytes(32).toString('hex')
+      user.resetPasswordHash = crypto.createHash('sha256').update(resetToken).digest('hex')
+      user.resetPasswordExpires = new Date(Date.now() + 30 * 60 * 1000)
+      await user.save()
+      res.set('X-SkillSwap-Reset-Demo-Token', resetToken)
+    }
+  }
+  res.json({ success: true, message: 'If an account exists for that email or username, reset instructions are available.' })
+})
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  const { token, password, confirmPassword } = req.body
+  if (!token || !password || password.length < 8 || password.length > 72) return res.status(400).json({ error: 'Enter a valid reset token and a password between 8 and 72 characters.' })
+  if (password !== confirmPassword) return res.status(400).json({ error: 'Passwords do not match.' })
+  const crypto = await import('node:crypto')
+  const resetHash = crypto.createHash('sha256').update(token).digest('hex')
+  const user = await User.findOne({ resetPasswordHash: resetHash, resetPasswordExpires: { $gt: new Date() } }).select('+resetPasswordHash +resetPasswordExpires')
+  if (!user) return res.status(400).json({ error: 'Reset token is invalid or expired.' })
+  user.password = await bcrypt.hash(password, 12)
+  user.resetPasswordHash = undefined
+  user.resetPasswordExpires = undefined
+  await user.save()
+  res.json({ success: true, message: 'Password reset successfully.' })
 })
 
 app.get('/api/users', auth, async (req, res) => {

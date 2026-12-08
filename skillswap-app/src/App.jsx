@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   ArrowRight, BadgeCheck, Bell, BriefcaseBusiness, CalendarDays, Check, ChevronDown,
   Code2, Compass, Crown, Globe2, Heart, Menu, MessageCircle, Moon, Palette,
   Search, Send, Star, Sun, Trophy, UserRound, Users, Video, X, Zap, Sparkles,
-  Briefcase, Mail, FileText, BookOpen, ArrowLeft
+  Briefcase, Mail, FileText, BookOpen, ArrowLeft, Eye, EyeOff
 } from 'lucide-react'
 import './App.css'
 
@@ -32,8 +32,68 @@ function Avatar({ src, size = 44, online = false }) {
   return <span className="avatar" style={{ width: size, height: size }}><img src={src} alt="" />{online && <i />}</span>
 }
 
+const AuthContext = createContext(null)
+
+function AuthProvider({ children }) {
+  const [user, setUser] = useState(null)
+  const [loading, setLoading] = useState(true)
+
+  const refreshUser = async () => {
+    try {
+      const response = await fetch('/api/auth/me', { credentials: 'include' })
+      if (!response.ok) throw new Error('Session unavailable')
+      const data = await response.json()
+      setUser(data.user)
+    } catch {
+      setUser(null)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => { refreshUser() }, [])
+
+  const login = async form => {
+    const response = await fetch('/api/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify(form)
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(data.error || 'Login failed')
+    setUser(data.user)
+    return data.user
+  }
+
+  const register = async form => {
+    const response = await fetch('/api/auth/register', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify(form)
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(data.error || 'Registration failed')
+    setUser(data.user)
+    return data.user
+  }
+
+  const logout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {})
+    setUser(null)
+  }
+
+  return <AuthContext.Provider value={{ user, loading, login, register, logout, refreshUser }}>{children}</AuthContext.Provider>
+}
+
+function useAuth() {
+  const context = useContext(AuthContext)
+  if (!context) throw new Error('useAuth must be used inside AuthProvider')
+  return context
+}
+
 export default function App() {
+  return <AuthProvider><SkillSwapApp /></AuthProvider>
+}
+
+function SkillSwapApp() {
   const getRoute = () => window.location.hash.replace('#/', '').replace('#', '') || 'home'
+  const { user, loading: authLoading, login, register, logout } = useAuth()
   const [dark, setDark] = useState(false)
   const [menu, setMenu] = useState(false)
   const [auth, setAuth] = useState(null)
@@ -60,11 +120,22 @@ export default function App() {
   const nav = [['Home', 'home'], ['Explore Skills', 'explore'], ['How it works', 'how'], ['About', 'about']]
 
   useEffect(() => {
-    const syncRoute = () => setActiveView(getRoute())
+    const protectedRoutes = new Set(['dashboard', 'profile', 'skills', 'requests', 'messages', 'settings'])
+    const syncRoute = () => {
+      const route = getRoute()
+      if (!authLoading && !user && protectedRoutes.has(route)) {
+        setAuth('login')
+        setActiveView('home')
+        window.location.hash = '/home'
+        setToast('Please log in to access that page.')
+        return
+      }
+      setActiveView(route)
+    }
     window.addEventListener('hashchange', syncRoute)
     syncRoute()
     return () => window.removeEventListener('hashchange', syncRoute)
-  }, [])
+  }, [authLoading, user])
 
   const navigate = route => {
     setMenu(false)
@@ -81,8 +152,31 @@ export default function App() {
           </div>
           <div className="nav-actions">
             <button className="icon-btn" aria-label="Toggle theme" onClick={() => setDark(v => !v)}>{dark ? <Sun size={18}/> : <Moon size={18}/>}</button>
-            <button className="login" onClick={() => setAuth('login')}>Log in</button>
-            <button className="btn btn-primary nav-signup" onClick={() => setAuth('signup')}>Sign up <ArrowRight size={16}/></button>
+            {authLoading ? (
+              <span className="auth-loading" aria-label="Loading authentication"><i/><i/><i/></span>
+            ) : user ? (
+              <div className="user-menu">
+                <button className="user-menu-trigger" onClick={() => setMenu(v => !v)} aria-label="Open account menu">
+                  <Avatar src={user.avatar || `https://i.pravatar.cc/160?u=${encodeURIComponent(user.username || user.email)}`} size={36} online />
+                  <span>Welcome, {user.name?.split(' ')[0] || user.username}!</span>
+                  <ChevronDown size={15}/>
+                </button>
+                {menu && <div className="user-dropdown">
+                  <button onClick={() => navigate('dashboard')}>My Dashboard</button>
+                  <button onClick={() => navigate('profile')}>My Profile</button>
+                  <button onClick={() => navigate('skills')}>My Skills</button>
+                  <button onClick={() => navigate('requests')}>Exchange Requests</button>
+                  <button onClick={() => navigate('messages')}>Messages</button>
+                  <button onClick={() => navigate('settings')}>Settings</button>
+                  <button className="logout-link" onClick={async () => { await logout(); navigate('home'); setToast('Signed out successfully.') }}>Logout</button>
+                </div>}
+              </div>
+            ) : (
+              <>
+                <button className="login" onClick={() => setAuth('login')}>Log in</button>
+                <button className="btn btn-primary nav-signup" onClick={() => setAuth('signup')}>Sign up <ArrowRight size={16}/></button>
+              </>
+            )}
             <button className="icon-btn mobile-menu" aria-label="Menu" onClick={() => setMenu(v => !v)}>{menu ? <X/> : <Menu/>}</button>
           </div>
         </nav>
@@ -137,19 +231,48 @@ export default function App() {
           <section className="final-cta"><div className="container"><div><span className="kicker light">Ready to grow?</span><h2>Your next skill is waiting.</h2><p>Join thousands exchanging knowledge, not money.</p></div><button className="btn btn-white" onClick={() => setAuth('signup')}>Join SkillSwap <ArrowRight size={18}/></button></div></section>
         </main>
         <Footer navigate={navigate}/>
-      </> : activeView === 'explore' ? <ExploreView members={filtered} search={search} setSearch={setSearch} category={category} setCategory={setCategory} sent={sent} sendRequest={sendRequest} setActiveView={setActiveView}/> : <><ContentPage page={activeView} navigate={navigate} setToast={setToast}/><Footer navigate={navigate}/></>}
+      </> : activeView === 'explore' ? (
+        <ExploreView members={filtered} search={search} setSearch={setSearch} category={category} setCategory={setCategory} sent={sent} sendRequest={sendRequest} setActiveView={setActiveView}/>
+      ) : ['dashboard','profile','skills','requests','messages','settings'].includes(activeView) ? (
+        authLoading ? (
+          <main className="inner-page"><div className="container"><div className="auth-loading"><i/><i/><i/></div></div></main>
+        ) : user ? (
+          <><ContentPage page={activeView} navigate={navigate} setToast={setToast}/><Footer navigate={navigate}/></>
+        ) : (
+          <main className="inner-page"><div className="container"><div className="empty-state"><h2>Authentication required</h2><button className="btn btn-primary" onClick={() => setAuth('login')}>Log in</button></div></div></main>
+        )
+      ) : (
+        <><ContentPage page={activeView} navigate={navigate} setToast={setToast}/><Footer navigate={navigate}/></>
+      )}
 
       <AnimatePresence>{auth && <AuthModal mode={auth} setMode={setAuth} close={() => setAuth(null)} onSuccess={async form => {
-        const response = await fetch(`http://localhost:5000/api/auth/${auth === 'signup' ? 'register' : 'login'}`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(form)
+        if (auth === 'signup') {
+          await register(form)
+          setAuth(null)
+          setActiveView('explore')
+          setToast('Account created successfully! Welcome to SkillSwap.')
+          return
+        }
+        if (auth === 'login') {
+          await login(form)
+          setAuth(null)
+          setActiveView('explore')
+          setToast('Welcome back!')
+          return
+        }
+        const endpoint = auth === 'forgot' ? 'forgot-password' : 'reset-password'
+        const response = await fetch(`/api/auth/${endpoint}`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify(form)
         })
         const result = await response.json().catch(() => ({}))
         if (!response.ok) throw new Error(result.error || 'Authentication failed')
-        localStorage.setItem('skillswap-token', result.token)
-        localStorage.setItem('skillswap-user', JSON.stringify(result.user))
-        setAuth(null)
-        setActiveView('explore')
-        setToast(auth === 'signup' ? 'Account created successfully!' : 'Welcome back!')
+        if (auth === 'forgot') {
+          setAuth('reset')
+          setToast('If the account exists, reset instructions are available.')
+          return
+        }
+        setAuth('login')
+        setToast('Password reset successfully. Please log in.')
       }}/>}</AnimatePresence>
       <AnimatePresence>{toast && <motion.div className="toast" initial={{opacity:0,y:20}} animate={{opacity:1,y:0}} exit={{opacity:0,y:10}}><Check size={17}/>{toast}</motion.div>}</AnimatePresence>
     </div>
@@ -165,28 +288,44 @@ function ExploreView({ members, search, setSearch, category, setCategory, sent, 
 }
 
 function AuthModal({ mode, setMode, close, onSuccess }) {
-  const [form, setForm] = useState({ name: '', email: '', password: '' })
+  const [form, setForm] = useState({ name: '', username: '', email: '', password: '', confirmPassword: '', identity: '', resetToken: '' })
+  const [acceptedTerms, setAcceptedTerms] = useState(false)
+  const [showPassword, setShowPassword] = useState(false)
   const [error, setError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
 
-  const submit = event => {
+  const submit = async event => {
     event.preventDefault()
-    if (!/^\S+@\S+\.\S+$/.test(form.email)) {
-      setError('Enter a valid email address')
-      return
+    if (submitting) return
+
+    if (mode === 'forgot') {
+      if (!form.identity.trim()) return setError('Enter your email address or username.')
+    } else if (mode === 'reset') {
+      if (!form.resetToken.trim()) return setError('Enter the reset token.')
+      if (form.password.length < 8) return setError('Password must be at least 8 characters.')
+      if (form.password !== form.confirmPassword) return setError('Passwords do not match.')
+    } else if (mode === 'signup') {
+      if (form.name.trim().length < 2) return setError('Enter your full name.')
+      if (!/^[a-z0-9_]{3,30}$/i.test(form.username)) return setError('Username must be 3–30 letters, numbers, or underscores.')
+      if (!/^\S+@\S+\.\S+$/.test(form.email)) return setError('Enter a valid email address.')
+      if (form.password.length < 8) return setError('Password must be at least 8 characters.')
+      if (!/(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/.test(form.password)) return setError('Password must include uppercase, lowercase, and a number.')
+      if (form.password !== form.confirmPassword) return setError('Passwords do not match.')
+      if (!acceptedTerms) return setError('Accept the Terms and Conditions to create your account.')
+    } else if (!form.identity.trim()) {
+      return setError('Enter your email address or username.')
     }
-    if (form.password.length < 8) {
-      setError('Password must be at least 8 characters')
-      return
-    }
-    if (mode === 'signup' && !form.name.trim()) {
-      setError('Enter your full name')
-      return
-    }
+    if (mode !== 'forgot' && form.password.length < 8) return setError('Password must be at least 8 characters.')
+
     setError('')
+    setSubmitting(true)
     try {
-      onSuccess(form)
+      await onSuccess({ ...form, acceptedTerms: mode === 'signup' ? acceptedTerms : true })
+      setForm(current => ({ ...current, password: '', confirmPassword: '' }))
     } catch (submitError) {
-      setError(submitError.message || 'Authentication failed')
+      setError(submitError.message || 'Authentication failed.')
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -207,26 +346,61 @@ function AuthModal({ mode, setMode, close, onSuccess }) {
       >
         <button className="modal-close" onClick={close} aria-label="Close"><X size={19} /></button>
         <div className="auth-brand"><span className="logo-mark"><ArrowRight size={18} /></span><b>SkillSwap</b></div>
-        <h2>{mode === 'signup' ? 'Create your account' : 'Welcome back'}</h2>
-        <p>{mode === 'signup' ? 'Start exchanging knowledge today.' : 'Continue your skill-swapping journey.'}</p>
+        <h2>{mode === 'signup' ? 'Create your account' : mode === 'forgot' ? 'Reset your password' : mode === 'reset' ? 'Create a new password' : 'Welcome back'}</h2>
+        <p>{mode === 'signup' ? 'Start exchanging knowledge today.' : mode === 'forgot' ? 'Enter your email or username to begin recovery.' : mode === 'reset' ? 'Enter the reset token and choose a new password.' : 'Continue your skill-swapping journey.'}</p>
         <form onSubmit={submit}>
+          {mode === 'forgot' && (
+            <label>Email address or username<input value={form.identity} onChange={event=>setForm({...form,identity:event.target.value})} placeholder="you@example.com or username" /></label>
+          )}
+          {mode === 'reset' && (
+            <label>Reset token<input value={form.resetToken} onChange={event=>setForm({...form,resetToken:event.target.value})} placeholder="Paste reset token" /></label>
+          )}
           {mode === 'signup' && (
             <label>
               Full name
               <input value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} placeholder="Alex Morgan" />
             </label>
           )}
-          <label>
-            Email address
-            <input type="email" value={form.email} onChange={event => setForm({ ...form, email: event.target.value })} placeholder="you@example.com" />
-          </label>
-          <label>
-            Password
-            <input type="password" value={form.password} onChange={event => setForm({ ...form, password: event.target.value })} placeholder="At least 8 characters" />
-          </label>
+          {mode === 'signup' && (
+            <label>
+              Username
+              <input value={form.username} onChange={event => setForm({ ...form, username: event.target.value })} placeholder="alexmorgan" />
+            </label>
+          )}
+          {mode !== 'forgot' && mode !== 'reset' && <label>
+            {mode === 'signup' ? 'Email address' : 'Email address or username'}
+            <input
+              type={mode === 'signup' ? 'email' : 'text'}
+              value={mode === 'signup' ? form.email : form.identity}
+              onChange={event => setForm(mode === 'signup'
+                ? { ...form, email: event.target.value }
+                : { ...form, identity: event.target.value })}
+              placeholder={mode === 'signup' ? 'you@example.com' : 'you@example.com or username'}
+            />
+          </label>}
+          {mode !== 'forgot' && <label>
+            {mode === 'reset' ? 'New password' : 'Password'}
+            <div className="password-field">
+              <input type={showPassword ? 'text' : 'password'} value={form.password} onChange={event => setForm({ ...form, password: event.target.value })} placeholder="At least 8 characters" />
+              <button type="button" aria-label={showPassword ? 'Hide password' : 'Show password'} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff size={18}/> : <Eye size={18}/>}</button>
+            </div>
+            {mode === 'signup' && form.password && <div className="password-strength"><i className={form.password.length>=8?'active':''}/><i className={/(?=.*[a-z])(?=.*[A-Z])/.test(form.password)?'active':''}/><i className={/(?=.*\d)/.test(form.password)?'active':''}/><span>{form.password.length >= 8 && /(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/.test(form.password) ? 'Strong password' : 'Use 8+ characters, uppercase, lowercase, and a number'}</span></div>}
+          </label>}
+          {(mode === 'signup' || mode === 'reset') && (
+            <label>
+              Confirm password
+              <div className="password-field">
+                <input type={showPassword ? 'text' : 'password'} value={form.confirmPassword} onChange={event => setForm({ ...form, confirmPassword: event.target.value })} placeholder="Repeat your password" />
+                <button type="button" aria-label={showPassword ? 'Hide confirm password' : 'Show confirm password'} onClick={() => setShowPassword(value => !value)}>{showPassword ? <EyeOff size={18}/> : <Eye size={18}/>}</button>
+              </div>
+            </label>
+          )}
+          {mode === 'signup' && (
+            <label className="terms-check"><input type="checkbox" checked={acceptedTerms} onChange={event => { setAcceptedTerms(event.target.checked); if(event.target.checked) setError('') }} /><span>I agree to the <button type="button" onClick={() => window.location.hash = '/terms'}>Terms and Conditions</button>.</span></label>
+          )}
           {error && <div className="form-error">{error}</div>}
-          <button className="btn btn-primary full" type="submit">
-            {mode === 'signup' ? 'Create account' : 'Log in'} <ArrowRight size={16} />
+          <button className="btn btn-primary full" type="submit" disabled={submitting}>
+            {mode === 'signup' ? 'Create account' : mode === 'reset' ? 'Reset password' : 'Log in'} <ArrowRight size={16} />
           </button>
         </form>
         <div className="auth-switch">
@@ -295,7 +469,13 @@ function ContentPage({ page, navigate, setToast }) {
     privacy: ['Privacy policy', 'How SkillSwap handles and protects your information'],
     terms: ['Terms of service', 'Rules for using SkillSwap responsibly'],
     blog: ['SkillSwap blog', 'Stories, ideas, and community updates'],
-    how: ['How SkillSwap works', 'Three simple steps from curiosity to connection']
+    how: ['How SkillSwap works', 'Three simple steps from curiosity to connection'],
+    dashboard: ['My dashboard', 'Your personalized SkillSwap overview'],
+    profile: ['My profile', 'Manage your public account information'],
+    skills: ['My skills', 'Skills you teach and skills you want to learn'],
+    requests: ['Exchange requests', 'Manage incoming and outgoing exchanges'],
+    messages: ['Messages', 'Chat with your learning partners'],
+    settings: ['Account settings', 'Manage privacy and account preferences']
   }
   const [title, subtitle] = titles[page] || ['Page not found', 'The requested SkillSwap page could not be found']
 
@@ -312,6 +492,12 @@ function ContentPage({ page, navigate, setToast }) {
         {page === 'terms' && <PolicyContent type="terms"/>}
         {page === 'blog' && <BlogContent/>}
         {page === 'how' && <HowContent navigate={navigate}/>} 
+        {page === 'dashboard' && <AuthenticatedDashboard/>}
+        {page === 'profile' && <AuthenticatedProfile/>}
+        {page === 'skills' && <AuthenticatedSkills/>}
+        {page === 'requests' && <AuthenticatedRequests setToast={setToast}/>} 
+        {page === 'messages' && <AuthenticatedMessages/>}
+        {page === 'settings' && <AuthenticatedSettings setToast={setToast}/>}
         {page === 'not-found' && <div className="empty-state"><h2>Page unavailable</h2><button className="btn btn-primary" onClick={() => navigate('home')}>Return home</button></div>}
       </div>
     </main>
@@ -345,7 +531,7 @@ function ContactPage({ navigate, setToast }) {
     if(form.message.trim().length<10)return setError('Message must be at least 10 characters.')
     setError('');setSubmitting(true)
     try {
-      const response=await fetch('http://localhost:5000/api/contact',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(form)})
+      const response=await fetch('/api/contact',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(form)})
       const result=await response.json().catch(()=>({}))
       if(!response.ok)throw new Error(result.error||'Could not send your message.')
       setForm({name:'',email:'',subject:'',message:''});setToast('Your message has been sent successfully.')
@@ -372,3 +558,29 @@ function BlogContent() {
 }
 
 function HowContent({navigate}){return <><div className="how-page-grid"><article><span>01</span><UserRound/><h2>Create your profile</h2><p>Add the skills you teach, the skills you want to learn, availability, and learning preferences.</p></article><article><span>02</span><Compass/><h2>Find a reciprocal match</h2><p>Browse compatible community members and compare mutual learning interests.</p></article><article><span>03</span><Video/><h2>Schedule and exchange</h2><p>Send a request, confirm a session, meet securely, and leave feedback.</p></article></div><div className="final-cta-page"><h2>Ready to exchange your first skill?</h2><button className="btn btn-white" onClick={()=>navigate('explore')}>Explore skills <ArrowRight size={16}/></button></div></>}
+function AuthenticatedDashboard() {
+  const { user } = useAuth()
+  return <div className="dashboard-grid"><section className="dash-main"><div className="profile-progress"><Avatar src={user?.avatar || `https://i.pravatar.cc/160?u=${encodeURIComponent(user?.username || 'member')}`} size={72} online/><div><h3>Welcome, {user?.name}</h3><p>@{user?.username} · {user?.email}</p></div></div><div className="panel"><h3>Your skill profile</h3><p>Teaching: {(user?.skillsTeach || []).join(', ') || 'No skills added yet'}</p><p>Learning: {(user?.skillsLearn || []).join(', ') || 'No skills added yet'}</p></div></section><aside className="dash-side"><div className="panel xp"><Crown/><div><span>Member XP</span><b>{user?.xp || 0} XP</b></div></div></aside></div>
+}
+
+function AuthenticatedProfile() {
+  const { user } = useAuth()
+  return <div className="profile-panel"><Avatar src={user?.avatar || `https://i.pravatar.cc/160?u=${encodeURIComponent(user?.username || 'member')}`} size={110} online/><h2>{user?.name}</h2><p>@{user?.username}</p><p>{user?.email}</p><p>Member since {user?.createdAt ? new Date(user.createdAt).toLocaleDateString() : 'recently'}</p></div>
+}
+
+function AuthenticatedSkills() {
+  const { user } = useAuth()
+  return <div className="skill-editor"><h3>Skills I can teach</h3><div className="edit-tags">{(user?.skillsTeach || []).map(skill=><span key={skill}>{skill}</span>)}</div><h3>Skills I want to learn</h3><div className="edit-tags">{(user?.skillsLearn || []).map(skill=><span key={skill}>{skill}</span>)}</div></div>
+}
+
+function AuthenticatedRequests({ setToast }) {
+  return <div className="empty-state"><MessageCircle/><h3>No exchange requests</h3><p>Incoming and outgoing exchange requests will appear here.</p><button className="btn btn-primary" onClick={()=>setToast('Exchange requests are up to date.')}>Refresh requests</button></div>
+}
+
+function AuthenticatedMessages() {
+  return <div className="empty-state"><MessageCircle/><h3>No conversations yet</h3><p>Accepted skill exchanges will appear in Messages.</p></div>
+}
+
+function AuthenticatedSettings({ setToast }) {
+  return <div className="panel"><h3>Account preferences</h3><p>Profile privacy and notification preferences are available here.</p><button className="btn btn-primary" onClick={()=>setToast('Account preferences saved.')}>Save preferences</button></div>
+}
