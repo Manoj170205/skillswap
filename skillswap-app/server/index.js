@@ -212,30 +212,34 @@ io.on('connection', socket => {
 app.use((error, req, res, next) => res.status(500).json({ error: error.message || 'Server error' }))
 
 const port = process.env.PORT || 5000
-async function start() {
+let memoryServer
+
+async function connectDatabase() {
+  if (mongoose.connection.readyState === 1) return
   let mongoUri = process.env.MONGODB_URI
-  let memoryServer
+
   if (!mongoUri) {
-    try {
-      memoryServer = await MongoMemoryServer.create()
-      mongoUri = memoryServer.getUri()
-      console.log('Using an in-memory MongoDB development database')
-    } catch (error) {
-      console.error('Could not start MongoDB:', error.message)
-      process.exit(1)
+    if (process.env.VERCEL || process.env.NODE_ENV === 'production') {
+      throw new Error('MONGODB_URI is required in production')
     }
+    memoryServer = await MongoMemoryServer.create()
+    mongoUri = memoryServer.getUri()
+    console.log('Using an in-memory MongoDB development database')
   }
 
-  mongoose.connect(mongoUri)
-    .then(() => httpServer.listen(port, () => console.log(`SkillSwap API running on http://localhost:${port}`)))
-    .catch(error => { console.error('MongoDB connection failed:', error.message); process.exit(1) })
-
-  const stop = async () => {
-    await mongoose.disconnect()
-    if (memoryServer) await memoryServer.stop()
-    process.exit(0)
-  }
-  process.on('SIGINT', stop)
-  process.on('SIGTERM', stop)
+  await mongoose.connect(mongoUri)
 }
-start()
+
+async function start() {
+  await connectDatabase()
+  httpServer.listen(port, () => console.log(`SkillSwap API running on http://localhost:${port}`))
+}
+
+export { app, connectDatabase }
+
+if (process.argv[1] && process.argv[1].endsWith('server/index.js')) {
+  start().catch(error => {
+    console.error('Server startup failed:', error.message)
+    process.exit(1)
+  })
+}
